@@ -157,6 +157,59 @@ func TestCleanupInstrumentationPreservesReceiverSelection(t *testing.T) {
 	}
 }
 
+func TestPrepareModuleFilesIsolatesHistoricalDependencies(t *testing.T) {
+	const moduleSource = "module example.com/workspace\n\ngo 1.26.0\n\n// Keep the current manifest byte-for-byte.\nrequire example.com/other v1.0.0\n"
+	const otherChecksum = "example.com/other v1.0.0 h1:unchanged\n"
+	for _, ref := range []string{"", "historical-commit"} {
+		t.Run("ref="+ref, func(t *testing.T) {
+			root, dir := t.TempDir(), t.TempDir()
+			originalSums := otherChecksum
+			if ref != "" {
+				// Existing matching checksums must not be duplicated by the overlay.
+				originalSums += historicalCryptoChecksums[0] + "\n"
+			}
+			original := map[string]string{"go.mod": moduleSource, "go.sum": originalSums}
+			for name, contents := range original {
+				if err := os.WriteFile(filepath.Join(root, name), []byte(contents), 0644); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := prepareModuleFiles(root, dir, ref); err != nil {
+				t.Fatal(err)
+			}
+			for name, contents := range original {
+				workspace, err := os.ReadFile(filepath.Join(root, name))
+				if err != nil || string(workspace) != contents {
+					t.Fatalf("workspace %s was changed: %v", name, err)
+				}
+				copied, err := os.ReadFile(filepath.Join(dir, name))
+				if err != nil {
+					t.Fatal(err)
+				}
+				if ref == "" {
+					if string(copied) != contents {
+						t.Fatalf("current snapshot %s differs from workspace", name)
+					}
+					continue
+				}
+				if name == "go.mod" {
+					for _, want := range []string{"module example.com/workspace", "example.com/other v1.0.0", "golang.org/x/crypto v0.14.0"} {
+						if !bytes.Contains(copied, []byte(want)) {
+							t.Fatalf("historical manifest lost %q: %s", want, copied)
+						}
+					}
+				} else {
+					for _, want := range append([]string{otherChecksum}, historicalCryptoChecksums...) {
+						if bytes.Count(copied, []byte(want)) != 1 {
+							t.Fatalf("historical sums must retain exactly one %q: %s", want, copied)
+						}
+					}
+				}
+			}
+		})
+	}
+}
+
 func TestCleanupInstrumentationRejectsAmbiguousSource(t *testing.T) {
 	for _, body := range []string{"return nil", "go s.session.Close(); go s.session.Close(); return nil"} {
 		_, err := instrumentCleanup([]byte("package yubihsm\nfunc (s *SessionManager) swapSession() error { " + body + " }"))
@@ -221,6 +274,34 @@ func (s *SessionManager) swapSessionContext(ctx context.Context) error {
 	ambiguous := bytes.Replace(source, []byte("return s.swapSessionContext(context.Background())"), []byte("go s.session.Close(); return s.swapSessionContext(context.Background())"), 1)
 	if _, err := instrumentCleanup(ambiguous); err == nil {
 		t.Fatal("cleanup in both swap methods must be rejected as ambiguous")
+	}
+}
+
+func TestCleanupInstrumentationRecognizesRecoveryWrapper(t *testing.T) {
+	source := []byte(`package yubihsm
+func (s *SessionManager) swapSession() error { return s.swapSessionContext(ctx) }
+func (s *SessionManager) swapSessionContext(ctx context.Context) error {
+	return s.replaceSessionContext(ctx, nil, false)
+}
+func (s *SessionManager) replaceSessionContext(ctx context.Context, expected *SecureChannel, conditional bool) error {
+	originalSession := s.session
+	go func() { defer s.workers.Done(); originalSession.CloseContext(ctx) }()
+	return nil
+}`)
+	instrumented, err := instrumentCleanup(source)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := parser.ParseFile(token.NewFileSet(), "manager.go", instrumented, 0); err != nil {
+		t.Fatalf("instrumentation produced invalid Go: %v", err)
+	}
+	for _, hook := range []string{"regressionNotifyAfterClose()", "regressionPauseBeforeClose()"} {
+		if bytes.Count(instrumented, []byte(hook)) != 1 {
+			t.Fatalf("expected exactly one %s in recovery cleanup", hook)
+		}
+	}
+	if !bytes.Contains(instrumented, []byte("return s.replaceSessionContext(ctx, nil, false)")) {
+		t.Fatal("the swap wrapper was unexpectedly changed")
 	}
 }
 

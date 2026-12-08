@@ -135,7 +135,8 @@ func run() error {
 		WorkspaceHead: head, WorkspaceModule: modulePath, Race: *withRace, Count: *count,
 		Instrumentations: []string{
 			"Historical source comes from git archive of each pinned commit; workspace source includes current tracked and untracked Go files.",
-			"All snapshots use the workspace manager_regression_test.go, internal/mockhsm, go.mod, and go.sum.",
+			"All snapshots use the workspace manager_regression_test.go and internal/mockhsm. Module files start from the workspace go.mod and go.sum.",
+			"Historical snapshots alone add golang.org/x/crypto v0.14.0 and pinned checksums for their unchanged PBKDF2 imports; current-workspace module files are copied unchanged.",
 			fmt.Sprintf("Historical CertusOne and Indoff imports are normalized to the workspace module %s.", modulePath),
 			"Cleanup goroutines receive test-only before/after scheduling hooks; direct go method calls retain caller-side receiver evaluation.",
 		},
@@ -295,10 +296,11 @@ func prepare(root, dir, ref, modulePath string) error {
 			return err
 		}
 	}
-	for _, name := range []string{"go.mod", "go.sum", "manager_regression_test.go"} {
-		if err := copyFile(filepath.Join(root, name), filepath.Join(dir, name)); err != nil {
-			return err
-		}
+	if err := prepareModuleFiles(root, dir, ref); err != nil {
+		return err
+	}
+	if err := copyFile(filepath.Join(root, "manager_regression_test.go"), filepath.Join(dir, "manager_regression_test.go")); err != nil {
+		return err
 	}
 	if err := filepath.WalkDir(filepath.Join(root, "internal", "mockhsm"), func(path string, entry os.DirEntry, walkErr error) error {
 		if walkErr != nil {
@@ -350,6 +352,60 @@ func prepare(root, dir, ref, modulePath string) error {
 		return err
 	}
 	return os.WriteFile(filepath.Join(dir, "regression_instrumented_test.go"), []byte("package yubihsm\n\nfunc init() { regressionCloseHookInstalled = true }\n"), 0644)
+}
+
+// The historical sources still import x/crypto/pbkdf2. Keep their previous
+// comparison baseline independent of production's migration to crypto/pbkdf2.
+const historicalCryptoRequirement = "golang.org/x/crypto@v0.14.0"
+
+var historicalCryptoChecksums = []string{
+	"golang.org/x/crypto v0.14.0 h1:wBqGXzWJW6m1XrIKlAH0Hs1JJ7+9KBwnIO8v66Q9cHc=",
+	"golang.org/x/crypto v0.14.0/go.mod h1:MVFd36DqK4CsrnJYDkBA3VC4m2GkXAM0PvzMCn4JQf4=",
+}
+
+func prepareModuleFiles(root, dir, ref string) error {
+	for _, name := range []string{"go.mod", "go.sum"} {
+		if err := copyFile(filepath.Join(root, name), filepath.Join(dir, name)); err != nil {
+			return err
+		}
+	}
+	if ref == "" {
+		return nil
+	}
+	// mod edit only changes the temporary manifest; it does not fetch modules.
+	cmd := exec.Command("go", "mod", "edit", "-require="+historicalCryptoRequirement)
+	cmd.Dir = dir
+	cmd.Env = append(os.Environ(), "GOWORK=off", "GOFLAGS=")
+	if output, err := cmd.CombinedOutput(); err != nil {
+		return fmt.Errorf("add historical PBKDF2 dependency: %w\n%s", err, output)
+	}
+	path := filepath.Join(dir, "go.sum")
+	sums, err := os.ReadFile(path)
+	if err != nil {
+		return err
+	}
+	known := make(map[string]string)
+	for _, line := range strings.Split(string(sums), "\n") {
+		fields := strings.Fields(line)
+		if len(fields) == 3 {
+			known[fields[0]+" "+fields[1]] = fields[2]
+		}
+	}
+	for _, line := range historicalCryptoChecksums {
+		fields := strings.Fields(line)
+		key := fields[0] + " " + fields[1]
+		if existing, ok := known[key]; ok {
+			if existing != fields[2] {
+				return fmt.Errorf("historical dependency checksum conflicts with workspace: %s", key)
+			}
+			continue
+		}
+		if len(sums) != 0 && sums[len(sums)-1] != '\n' {
+			sums = append(sums, '\n')
+		}
+		sums = append(sums, line+"\n"...)
+	}
+	return os.WriteFile(path, sums, 0644)
 }
 
 func extractArchive(dir string, data []byte) error {
@@ -426,7 +482,7 @@ func instrumentCleanup(source []byte) ([]byte, error) {
 	var candidates []*ast.GoStmt
 	for _, decl := range file.Decls {
 		fn, ok := decl.(*ast.FuncDecl)
-		if !ok || (fn.Name.Name != "swapSession" && fn.Name.Name != "swapSessionContext") {
+		if !ok || (fn.Name.Name != "swapSession" && fn.Name.Name != "swapSessionContext" && fn.Name.Name != "replaceSessionContext") {
 			continue
 		}
 		ast.Inspect(fn.Body, func(node ast.Node) bool {

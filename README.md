@@ -119,6 +119,47 @@ waiting; direct secure-channel calls check it again after acquiring their lock.
 Cancellation of an encrypted request does not establish whether the HSM executed
 it, and does not make it safe to retry automatically.
 
+## Uncertain outcomes and recovery
+
+If an encrypted command reaches the connector but its response is missing,
+malformed, or fails authentication, the library retires that channel and returns
+an `*securechannel.OutcomeUnknownError`. The HSM may have executed the command.
+The manager returns that error without replaying the command; before a later
+encrypted command, it authenticates a fresh session. Concurrent callers share
+an in-progress replacement, and a recovery failure is returned before their
+command is sent.
+
+Check `errors.Is(err, securechannel.ErrOutcomeUnknown)` before interpreting the
+underlying error. `errors.Is` and `errors.As` still expose the transport,
+cancellation, or device error through the wrapper, but an unauthenticated outer
+device error does not establish the outcome of the encrypted command. A verified
+device rejection inside an authenticated response remains a normal
+`*commands.Error` and leaves the session usable. Local validation failures and
+cancellation before connector invocation also leave the session usable.
+
+Direct secure-channel users can check `IsUsable()`. A retired or successfully
+closed channel rejects subsequent authenticated operations with
+`securechannel.ErrSessionInvalidated` without contacting the device. Create and
+authenticate a new channel instead. `SessionManager.Close()` may also return
+that error when its current channel has been retired: its workers stop, but it
+cannot safely send a device-close command on that channel. Any surviving device
+session is left to expire through the device's inactivity timeout.
+
+## Cryptographic dependencies
+
+Password derivation uses Go's `crypto/pbkdf2` with Yubico's existing SHA-256,
+10,000-iteration, `Yubico`-salt, 32-byte convention. `authkey.NewFromPassword`
+keeps its signature; `authkey.DeriveFromPassword` adds an error-returning form.
+The session and password-command constructors propagate derivation errors.
+In Go's FIPS-only runtime mode, the fixed six-byte salt is rejected; the checked
+API returns that error and the legacy no-error API panics. The derivation
+parameters are never silently changed to bypass runtime policy.
+
+Cryptograms and response MACs use constant-time comparisons. Tests include
+independent PBKDF2, NIST AES-CMAC, session-key, cryptogram, and MAC-chain vectors.
+The pinned CMAC dependency remains unchanged; its upstream production-use
+caveat and the review decision are recorded in [cryptography notes](docs/cryptography.md).
+
 ## Logging
 
 `NewSessionManagerWithLogger` accepts this package's small logging interface:

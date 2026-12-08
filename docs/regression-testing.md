@@ -6,9 +6,10 @@ production synchronization.
 
 ## Run the tests
 
-Use Go 1.27 and Git with this repository's full history available. Dependencies
-are the existing dependencies in `go.mod`; no Rust compiler, container, or HSM
-service is needed.
+Use Go 1.27 and Git with this repository's full history available. Current checks
+use the dependencies in `go.mod`. Historical comparisons also use the runner's
+pinned `golang.org/x/crypto v0.14.0` dependency for the archived PBKDF2 imports;
+no Rust compiler, container, or HSM service is needed.
 
 ```sh
 go test ./...
@@ -94,6 +95,10 @@ original `go s.session.Close()` statement, the runner captures the method value
 in the caller before pausing the invoked goroutine. This preserves the original
 receiver-evaluation behavior. The after hook lets the test join cleanup before
 asserting state or releasing its fixtures.
+The runner recognizes cleanup in `swapSession`, `swapSessionContext`, or
+`replaceSessionContext`, including closures that use `CloseContext`. It leaves
+context creation, worker registration/completion, and session publication as
+written in the source; the hooks only control cleanup scheduling.
 
 The cleanup test explicitly skips during an ordinary `go test` invocation,
 because production code has no hook. Run `go run ./internal/regression -current`
@@ -130,10 +135,17 @@ authentication. The runner pins this observed upstream HEAD as an additional
 baseline; it does not silently follow future upstream changes.
 
 The runner extracts each pinned revision with `git archive`. It uses the same
-current tests, mock, `go.mod`, and `go.sum` for every comparison, and normalizes old
-CertusOne and Indoff import paths to the workspace module path read from `go.mod`.
-These compatibility changes
-and scheduling hooks are recorded in each report. No historical synchronization
+current tests and mock for every comparison, and normalizes old CertusOne and
+Indoff import paths to the workspace module path read from `go.mod`. Module files
+start from the workspace's `go.mod` and `go.sum`. Historical snapshots alone add
+`golang.org/x/crypto v0.14.0` and its pinned checksums, preserving the previous
+comparison baseline after production switched to the standard-library PBKDF2.
+The archived authentication code is unchanged. Current-workspace snapshots use
+the workspace module files without that overlay, and the repository's module
+files are never changed by the runner.
+
+These compatibility changes and scheduling hooks are recorded in each report.
+No historical synchronization
 decision is replaced with a reimplementation, and the working tree is not reset
 or checked out to another revision.
 

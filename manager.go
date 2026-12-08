@@ -26,22 +26,31 @@ type (
 
 		// lifecycle protects worker registration and shutdown. It is never held
 		// during I/O or while waiting for the command lock.
-		lifecycle sync.Mutex
-		workers   sync.WaitGroup
-		lifetime  context.Context
-		cancel    context.CancelFunc
-		destroyed bool
-		closeDone chan struct{}
-		closeErr  error
-		keepAlive *time.Timer
-		swapping  atomic.Bool
+		lifecycle  sync.Mutex
+		workers    sync.WaitGroup
+		lifetime   context.Context
+		cancel     context.CancelFunc
+		destroyed  bool
+		closeDone  chan struct{}
+		closeErr   error
+		keepAlive  *time.Timer
+		swapping   atomic.Bool
+		swapFlight *sessionSwap
 
 		logger Logger
 	}
 )
 
+// sessionSwap publishes its result before closing done. lifecycle protects the
+// current flight pointer; waiters release the command lock before waiting.
+type sessionSwap struct {
+	done chan struct{}
+	err  error
+}
+
 var (
-	echoPayload = []byte("keepalive")
+	echoPayload        = []byte("keepalive")
+	errSessionSwapping = errors.New("failed to start swap: session locked: already swapping")
 )
 
 const (
@@ -132,12 +141,14 @@ func (s *SessionManager) pingRoutine(ctx context.Context) {
 		if err != nil {
 			// Session seems to be dead - reconnect and swap
 			s.log(LevelError, "Keepalive command failed", Field{"error", err})
-			s.log(LevelInfo, "Keepalive session appears dead; attempting replacement", fields...)
-			err = s.swapSessionContext(ctx)
-			if err != nil {
-				s.log(LevelError, "Replacing dead session failed", Field{"error", err})
-			} else {
-				s.log(LevelInfo, "Keepalive session recovery completed", s.sessionLogFields()...)
+			if errors.Is(err, securechannel.ErrOutcomeUnknown) || errors.Is(err, securechannel.ErrSessionInvalidated) {
+				s.log(LevelInfo, "Keepalive session appears dead; attempting replacement", fields...)
+				if err := s.lockUsableSession(ctx); err != nil {
+					s.log(LevelError, "Replacing dead session failed", Field{"error", err})
+				} else {
+					s.lock.Unlock()
+					s.log(LevelInfo, "Keepalive session recovery completed", s.sessionLogFields()...)
+				}
 			}
 		}
 
@@ -157,6 +168,12 @@ func (s *SessionManager) swapSession() error {
 }
 
 func (s *SessionManager) swapSessionContext(ctx context.Context) error {
+	return s.replaceSessionContext(ctx, nil, false)
+}
+
+// A conditional swap belongs to the session observed by its caller. If another
+// swap already replaced that session, a delayed background worker is a no-op.
+func (s *SessionManager) replaceSessionContext(ctx context.Context, expected *securechannel.SecureChannel, conditional bool) (err error) {
 	ctx, finish, err := s.beginWork(ctx)
 	if err != nil {
 		return err
@@ -164,15 +181,35 @@ func (s *SessionManager) swapSessionContext(ctx context.Context) error {
 	defer finish()
 	s.log(LevelDebug, "Trying to swap session")
 
-	// Lock swapping process
+	// Register the flight and claim the guard together so waiters always have a
+	// completion signal, including when authentication or publication fails.
+	s.lifecycle.Lock()
 	unlocked := s.swapping.CompareAndSwap(false, true)
 	if !unlocked {
-		return errors.New("failed to start swap: session locked: already swapping")
+		s.lifecycle.Unlock()
+		return errSessionSwapping
 	}
+	flight := &sessionSwap{done: make(chan struct{})}
+	s.swapFlight = flight
+	s.lifecycle.Unlock()
 	defer func() {
+		s.lifecycle.Lock()
+		flight.err = err
 		s.swapping.Store(false)
+		close(flight.done)
+		s.lifecycle.Unlock()
 		s.log(LevelInfo, "Session swap guard released")
 	}()
+	if conditional {
+		if err := s.lock.LockContext(ctx); err != nil {
+			return err
+		}
+		changed := s.session != expected
+		s.lock.Unlock()
+		if changed {
+			return nil
+		}
+	}
 	s.log(LevelInfo, "Session swap started")
 
 	s.log(LevelDebug, "Opening secure channel")
@@ -226,7 +263,9 @@ func (s *SessionManager) swapSessionContext(ctx context.Context) error {
 			ctx, cancel := context.WithTimeout(context.Background(), cleanupTimeout)
 			defer cancel()
 			err := originalSession.CloseContext(ctx)
-			if err != nil {
+			if errors.Is(err, securechannel.ErrSessionInvalidated) {
+				s.log(LevelDebug, "Retired session discarded locally", Field{"session_id", originalID})
+			} else if err != nil {
 				// Not a big deal if this fails; they close after 30 seconds of inactivity anyway.
 				// But if it is failing to close the session, this could indicate other problems.
 				s.log(LevelWarn, "Closing old session failed", Field{"session_id", originalID}, Field{"error", err})
@@ -245,7 +284,7 @@ func (s *SessionManager) swapSessionContext(ctx context.Context) error {
 }
 
 func (s *SessionManager) checkSessionHealth() {
-	if s.session == nil {
+	if s.session == nil || !s.session.IsUsable() {
 		return
 	}
 	fields := []Field{
@@ -255,9 +294,10 @@ func (s *SessionManager) checkSessionHealth() {
 	}
 	s.log(LevelTrace, "Session health check", fields...)
 	if s.session.Counter >= securechannel.MaxMessagesPerSession*0.9 && !s.swapping.Load() {
+		expected := s.session
 		s.log(LevelDebug, "Session nearing message limit; scheduling replacement", fields...)
 		s.startWorker(func(ctx context.Context) {
-			err := s.swapSessionContext(ctx)
+			err := s.replaceSessionContext(ctx, expected, true)
 			if err != nil {
 				s.log(LevelError, "Replacing session failed", Field{"error", err})
 			}
@@ -290,14 +330,16 @@ func (s *SessionManager) SendEncryptedCommand(c *commands.CommandMessage) (comma
 }
 
 // SendEncryptedCommandContext sends a command with cancellation while waiting
-// for the manager and during I/O when the connector supports contexts.
+// for the manager and during I/O when the connector supports contexts. It replaces
+// an unusable session before sending, but never replays a command whose outcome
+// is unknown. Recovery errors occur before this command is sent.
 func (s *SessionManager) SendEncryptedCommandContext(ctx context.Context, c *commands.CommandMessage) (commands.Response, error) {
 	ctx, finish, err := s.beginWork(ctx)
 	if err != nil {
 		return nil, err
 	}
 	defer finish()
-	if err := s.lock.LockContext(ctx); err != nil {
+	if err := s.lockUsableSession(ctx); err != nil {
 		return nil, err
 	}
 	defer s.lock.Unlock()
@@ -306,6 +348,41 @@ func (s *SessionManager) SendEncryptedCommandContext(ctx context.Context, c *com
 	}
 	defer s.checkSessionHealth()
 	return s.session.SendEncryptedCommandContext(ctx, c)
+}
+
+// lockUsableSession returns with the command lock held only on success. Failed
+// authentication is returned once; a later call can make another recovery attempt.
+func (s *SessionManager) lockUsableSession(ctx context.Context) error {
+	var recoveryErr error
+	for {
+		if err := s.lock.LockContext(ctx); err != nil {
+			return err
+		}
+		if s.session == nil {
+			s.lock.Unlock()
+			return errors.New("no session available")
+		}
+		if s.session.IsUsable() {
+			return nil
+		}
+		expected := s.session
+		s.lock.Unlock()
+		if recoveryErr != nil {
+			return fmt.Errorf("replacing unusable session: %w", recoveryErr)
+		}
+		recoveryErr = s.replaceSessionContext(ctx, expected, true)
+		if errors.Is(recoveryErr, errSessionSwapping) {
+			s.lifecycle.Lock()
+			flight := s.swapFlight
+			s.lifecycle.Unlock()
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-flight.done:
+				recoveryErr = flight.err
+			}
+		}
+	}
 }
 
 // SendCommand sends an unauthenticated command to the HSM and returns the parsed response

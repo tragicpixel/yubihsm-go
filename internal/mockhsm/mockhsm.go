@@ -6,6 +6,7 @@ package mockhsm
 import (
 	"crypto/aes"
 	"crypto/cipher"
+	"crypto/pbkdf2"
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
@@ -18,7 +19,6 @@ import (
 	"github.com/enceve/crypto/cmac"
 	"github.com/tragicpixel/yubihsm-go/commands"
 	"github.com/tragicpixel/yubihsm-go/connector"
-	"golang.org/x/crypto/pbkdf2"
 )
 
 var (
@@ -67,8 +67,12 @@ func NewWithLimit(password string, maxSessions int) *Device {
 	if maxSessions < 1 || maxSessions > 256 {
 		panic("mockhsm: session capacity must be between 1 and 256")
 	}
+	key, err := pbkdf2.Key(sha256.New, password, []byte("Yubico"), 10000, 32)
+	if err != nil {
+		panic(fmt.Errorf("mockhsm: derive authentication key: %w", err))
+	}
 	return &Device{
-		key:      pbkdf2.Key([]byte(password), []byte("Yubico"), 10000, 32, sha256.New),
+		key:      key,
 		limit:    maxSessions,
 		nextID:   1,
 		sessions: make(map[uint8]*session),

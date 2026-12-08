@@ -58,8 +58,11 @@ func TestAuthenticatedEchoAndClose(t *testing.T) {
 		t.Fatalf("unexpected close state: %+v", afterClose)
 	}
 	command, _ := commands.CreateEchoCommand([]byte("closed"))
-	if _, err := s.SendEncryptedCommand(command); !errors.Is(err, mockhsm.ErrNoSession) {
-		t.Fatalf("closed session: got %v, want ErrNoSession", err)
+	if _, err := s.SendEncryptedCommand(command); !errors.Is(err, securechannel.ErrSessionInvalidated) {
+		t.Fatalf("closed session: got %v, want ErrSessionInvalidated", err)
+	}
+	if got := d.Snapshot(); got.Requests != afterClose.Requests {
+		t.Fatal("closed session sent another request")
 	}
 }
 

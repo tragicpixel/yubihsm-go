@@ -6,10 +6,12 @@ import (
 	"crypto/aes"
 	"crypto/cipher"
 	"crypto/rand"
+	"crypto/subtle"
 	"encoding/binary"
 	"errors"
 	"fmt"
 	"sync"
+	"sync/atomic"
 
 	"github.com/enceve/crypto/cmac"
 	"github.com/tragicpixel/yubihsm-go/authkey"
@@ -28,6 +30,9 @@ type (
 		keyChain *KeyChain
 		// channelLock is used to lock encrypted communications to prevent race conditions
 		channelLock sync.Mutex
+		// invalidated prevents reuse after closure or an uncertain command outcome.
+		// It is private so resetting exported state cannot revive an old session.
+		invalidated atomic.Bool
 
 		// ID is the ID of the session with the HSM
 		ID uint8
@@ -92,9 +97,13 @@ var ErrAuthCryptogram = errors.New("authentication failed: device sent wrong cry
 // NewSecureChannel initiates a new secure channel to communicate with an HSM using the given authKey
 // Call Authenticate next to establish a session.
 func NewSecureChannel(connector connector.Connector, authKeySlot uint16, password string) (*SecureChannel, error) {
+	key, err := authkey.DeriveFromPassword(password)
+	if err != nil {
+		return nil, err
+	}
 	channel := &SecureChannel{
 		ID:            0,
-		AuthKey:       authkey.NewFromPassword(password),
+		AuthKey:       key,
 		MACChainValue: make([]byte, 16),
 		SecurityLevel: SecurityLevelUnauthenticated,
 		authKeySlot:   authKeySlot,
@@ -102,7 +111,7 @@ func NewSecureChannel(connector connector.Connector, authKeySlot uint16, passwor
 	}
 
 	hostChallenge := make([]byte, 8)
-	_, err := rand.Read(hostChallenge)
+	_, err = rand.Read(hostChallenge)
 	if err != nil {
 		return nil, err
 	}
@@ -120,12 +129,18 @@ func (s *SecureChannel) Authenticate() error {
 // In-flight cancellation requires a connector.ContextConnector implementation.
 // Waiting for another operation on this channel is not interruptible; ctx is
 // checked again when the channel lock becomes available.
-func (s *SecureChannel) AuthenticateContext(ctx context.Context) error {
+func (s *SecureChannel) AuthenticateContext(ctx context.Context) (err error) {
+	if s.invalidated.Load() {
+		return ErrSessionInvalidated
+	}
 	if err := contextError(ctx); err != nil {
 		return err
 	}
 	s.channelLock.Lock()
 	defer s.channelLock.Unlock()
+	if s.invalidated.Load() {
+		return ErrSessionInvalidated
+	}
 	if err := contextError(ctx); err != nil {
 		return err
 	}
@@ -141,6 +156,13 @@ func (s *SecureChannel) AuthenticateContext(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	// Once creation succeeded, a failed handshake must not reuse its challenge
+	// or partially advanced MAC state. A fresh channel can start a new session.
+	defer func() {
+		if err != nil {
+			s.retire()
+		}
+	}()
 
 	createSessionResp, match := response.(*commands.CreateSessionResponse)
 	if !match {
@@ -162,7 +184,7 @@ func (s *SecureChannel) AuthenticateContext(ctx context.Context) error {
 		return err
 	}
 
-	if !bytes.Equal(deviceCryptogram, createSessionResp.CardCryptogram) {
+	if subtle.ConstantTimeCompare(deviceCryptogram, createSessionResp.CardCryptogram) != 1 {
 		return ErrAuthCryptogram
 	}
 
@@ -177,7 +199,7 @@ func (s *SecureChannel) AuthenticateContext(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	_, err = s.sendMACCommand(ctx, authenticateCommand)
+	_, _, err = s.sendMACCommand(ctx, authenticateCommand)
 	if err != nil {
 		return err
 	}
@@ -199,11 +221,31 @@ func (s *SecureChannel) SendCommand(c *commands.CommandMessage) (commands.Respon
 // Legacy connectors are checked for cancellation before Request is called, but
 // cannot be interrupted once their Request method is running.
 func (s *SecureChannel) SendCommandContext(ctx context.Context, c *commands.CommandMessage) (commands.Response, error) {
-	if err := contextError(ctx); err != nil {
+	resp, _, err := s.request(ctx, c, nil)
+	if err != nil {
 		return nil, err
 	}
+	return parseCommandResponse(resp, c.CommandType)
+}
+
+// request reports whether the connector was invoked. beforeRequest commits
+// staged secure-channel state only after all local validation and cancellation
+// checks pass; a caller supplying it must hold channelLock.
+func (s *SecureChannel) request(ctx context.Context, c *commands.CommandMessage, beforeRequest func()) ([]byte, bool, error) {
+	if err := contextError(ctx); err != nil {
+		return nil, false, err
+	}
 	if _, err := c.Serialize(); err != nil {
-		return nil, err
+		return nil, false, err
+	}
+	if s.connector == nil {
+		return nil, false, errors.New("nil connector")
+	}
+	if err := contextError(ctx); err != nil {
+		return nil, false, err
+	}
+	if beforeRequest != nil {
+		beforeRequest()
 	}
 	var resp []byte
 	var err error
@@ -212,11 +254,7 @@ func (s *SecureChannel) SendCommandContext(ctx context.Context, c *commands.Comm
 	} else {
 		resp, err = s.connector.Request(c)
 	}
-	if err != nil {
-		return nil, err
-	}
-
-	return parseCommandResponse(resp, c.CommandType)
+	return resp, true, err
 }
 
 // SendEncryptedCommand sends an encrypted & authenticated command to the HSM
@@ -229,7 +267,13 @@ func (s *SecureChannel) SendEncryptedCommand(c *commands.CommandMessage) (comman
 // request. In-flight cancellation requires connector.ContextConnector support.
 // Waiting for another operation on this channel is not interruptible; ctx is
 // checked again when the channel lock becomes available.
+// After a connector call, an untrusted or missing result returns
+// ErrOutcomeUnknown and permanently retires this channel. A later call is never
+// a replay of that command and returns ErrSessionInvalidated without sending.
 func (s *SecureChannel) SendEncryptedCommandContext(ctx context.Context, c *commands.CommandMessage) (commands.Response, error) {
+	if s.invalidated.Load() {
+		return nil, ErrSessionInvalidated
+	}
 	if err := contextError(ctx); err != nil {
 		return nil, err
 	}
@@ -237,6 +281,9 @@ func (s *SecureChannel) SendEncryptedCommandContext(ctx context.Context, c *comm
 	// counter and authentication state left by the preceding command.
 	s.channelLock.Lock()
 	defer s.channelLock.Unlock()
+	if s.invalidated.Load() {
+		return nil, ErrSessionInvalidated
+	}
 	if err := contextError(ctx); err != nil {
 		return nil, err
 	}
@@ -284,21 +331,24 @@ func (s *SecureChannel) SendEncryptedCommandContext(ctx context.Context, c *comm
 	encrypter.CryptBlocks(encryptedCommand, paddedCommand)
 
 	// Send the wrapped command in a SessionMessage
-	resp, err := s.sendMACCommand(ctx, &commands.CommandMessage{
+	resp, invoked, err := s.sendMACCommand(ctx, &commands.CommandMessage{
 		CommandType: commands.CommandTypeSessionMessage,
 		Data:        encryptedCommand,
 	})
 	if err != nil {
+		if invoked {
+			return nil, s.unknownOutcome(err)
+		}
 		return nil, err
 	}
 
 	// Cast and check the response
 	sessionMessage, match := resp.(*commands.SessionMessageResponse)
 	if !match {
-		return nil, errors.New("invalid response type")
+		return nil, s.unknownOutcome(errors.New("invalid response type"))
 	}
 	if sessionMessage.SessionID != s.ID {
-		return nil, errors.New("invalid response session ID")
+		return nil, s.unknownOutcome(errors.New("invalid response session ID"))
 	}
 
 	// Verify MAC
@@ -308,11 +358,11 @@ func (s *SecureChannel) SendEncryptedCommandContext(ctx context.Context, c *comm
 		Data:        sessionMessage.EncryptedData,
 	}, MessageTypeResponse)
 	if err != nil {
-		return nil, fmt.Errorf("failed to calculate MAC: %w", err)
+		return nil, s.unknownOutcome(fmt.Errorf("failed to calculate MAC: %w", err))
 	}
 
-	if !bytes.Equal(expectedMac[:MACLength], sessionMessage.MAC) {
-		return nil, errors.New("invalid response MAC")
+	if subtle.ConstantTimeCompare(expectedMac[:MACLength], sessionMessage.MAC) != 1 {
+		return nil, s.unknownOutcome(errors.New("invalid response MAC"))
 	}
 
 	// Update session state
@@ -328,9 +378,44 @@ func (s *SecureChannel) SendEncryptedCommandContext(ctx context.Context, c *comm
 	// Parse and return the wrapped response
 	responseData, err := unpad(decryptedResponse)
 	if err != nil {
-		return nil, err
+		return nil, s.unknownOutcome(err)
 	}
-	return parseCommandResponse(responseData, c.CommandType)
+	response, err := parseCommandResponse(responseData, c.CommandType)
+	if err != nil {
+		var deviceError *commands.Error
+		if errors.As(err, &deviceError) {
+			// The inner error is covered by the validated response MAC. Both
+			// sides advanced the session and the rejection is a known result.
+			return nil, err
+		}
+		return nil, s.unknownOutcome(err)
+	}
+	if c.CommandType == commands.CommandTypeCloseSession {
+		s.retire()
+	}
+	return response, nil
+}
+
+// IsUsable reports whether an authenticated channel can accept another command.
+// Retired channels cannot be revived; construct and authenticate a fresh channel.
+func (s *SecureChannel) IsUsable() bool {
+	if s == nil {
+		return false
+	}
+	s.channelLock.Lock()
+	defer s.channelLock.Unlock()
+	return !s.invalidated.Load() && s.SecurityLevel == SecurityLevelAuthenticated && s.Counter < MaxMessagesPerSession
+}
+
+// retire and unknownOutcome are called with channelLock held.
+func (s *SecureChannel) retire() {
+	s.invalidated.Store(true)
+	s.SecurityLevel = SecurityLevelUnauthenticated
+}
+
+func (s *SecureChannel) unknownOutcome(cause error) error {
+	s.retire()
+	return &OutcomeUnknownError{Err: cause}
 }
 
 func (s *SecureChannel) Close() error {
@@ -353,27 +438,31 @@ func (s *SecureChannel) CloseContext(ctx context.Context) error {
 }
 
 // sendMACCommand sends a MAC authenticated command to the HSM and returns a parsed response
-func (s *SecureChannel) sendMACCommand(ctx context.Context, c *commands.CommandMessage) (commands.Response, error) {
+func (s *SecureChannel) sendMACCommand(ctx context.Context, c *commands.CommandMessage) (commands.Response, bool, error) {
 	if err := contextError(ctx); err != nil {
-		return nil, err
+		return nil, false, err
+	}
+	if c == nil {
+		return nil, false, errors.New("nil command")
 	}
 
 	// Set command sessionID to this session
-	c.SessionID = &s.ID
+	command := *c
+	command.SessionID = &s.ID
 
 	// Calculate MAC for the command
-	sum, err := s.calculateMAC(c, MessageTypeCommand)
+	sum, err := s.calculateMAC(&command, MessageTypeCommand)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 
-	// Update chain value
-	s.MACChainValue = sum
-
-	// Set command MAC to calculated mac
-	c.MAC = sum[:MACLength]
-
-	return s.SendCommandContext(ctx, c)
+	command.MAC = sum[:MACLength]
+	data, invoked, err := s.request(ctx, &command, func() { s.MACChainValue = sum })
+	if err != nil {
+		return nil, invoked, err
+	}
+	response, err := parseCommandResponse(data, command.CommandType)
+	return response, invoked, err
 }
 
 func contextError(ctx context.Context) error {
