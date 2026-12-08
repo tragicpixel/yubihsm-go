@@ -193,7 +193,7 @@ func TestPrepareModuleFilesIsolatesHistoricalDependencies(t *testing.T) {
 					continue
 				}
 				if name == "go.mod" {
-					for _, want := range []string{"module example.com/workspace", "example.com/other v1.0.0", "golang.org/x/crypto v0.14.0"} {
+					for _, want := range []string{"module example.com/workspace", "example.com/other v1.0.0", "golang.org/x/crypto v0.53.0", "github.com/enceve/crypto v0.0.0-20160707101852-34d48bb93815"} {
 						if !bytes.Contains(copied, []byte(want)) {
 							t.Fatalf("historical manifest lost %q: %s", want, copied)
 						}
@@ -207,6 +207,68 @@ func TestPrepareModuleFilesIsolatesHistoricalDependencies(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestHistoricalOverlayPreservesWorkspaceCryptoRequirement(t *testing.T) {
+	for _, version := range []string{"v0.53.0", "v0.54.0"} {
+		t.Run(version, func(t *testing.T) {
+			root, dir := t.TempDir(), t.TempDir()
+			requirement := "golang.org/x/crypto " + version + " // indirect"
+			moduleSource := "module example.com/workspace\n\ngo 1.26.0\nrequire " + requirement + "\n"
+			if err := os.WriteFile(filepath.Join(root, "go.mod"), []byte(moduleSource), 0644); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(root, "go.sum"), nil, 0644); err != nil {
+				t.Fatal(err)
+			}
+			if err := prepareModuleFiles(root, dir, "historical-commit"); err != nil {
+				t.Fatal(err)
+			}
+			module, err := os.ReadFile(filepath.Join(dir, "go.mod"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !bytes.Contains(module, []byte(requirement)) || bytes.Count(module, []byte("golang.org/x/crypto")) != 1 {
+				t.Fatalf("workspace requirement changed or duplicated: %s", module)
+			}
+		})
+	}
+}
+
+func TestRegressionSupportIncludesMockAdapterWithoutReplacingHistoricalCode(t *testing.T) {
+	root, dir := t.TempDir(), t.TempDir()
+	support := map[string]string{
+		"internal/mockhsm/mockhsm.go": "package mockhsm\nimport _ \"example.com/workspace/internal/cmac\"\n",
+		"internal/cmac/cmac.go":       "package cmac\n",
+		"internal/cmac/cmac_test.go":  "package cmac\n",
+	}
+	for name, contents := range support {
+		path := filepath.Join(root, filepath.FromSlash(name))
+		if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte(contents), 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	const historicalChannel = "package securechannel\nimport _ \"github.com/enceve/crypto/cmac\"\n"
+	path := filepath.Join(dir, "securechannel", "channel.go")
+	if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte(historicalChannel), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := copyRegressionSupport(root, dir); err != nil {
+		t.Fatal(err)
+	}
+	support["securechannel/channel.go"] = historicalChannel
+	for name, contents := range support {
+		actual, err := os.ReadFile(filepath.Join(dir, filepath.FromSlash(name)))
+		if err != nil || string(actual) != contents {
+			t.Fatalf("snapshot %s = %q, err=%v; want unchanged source %q", name, actual, err, contents)
+		}
 	}
 }
 

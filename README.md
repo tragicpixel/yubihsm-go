@@ -157,8 +157,9 @@ parameters are never silently changed to bypass runtime policy.
 
 Cryptograms and response MACs use constant-time comparisons. Tests include
 independent PBKDF2, NIST AES-CMAC, session-key, cryptogram, and MAC-chain vectors.
-The pinned CMAC dependency remains unchanged; its upstream production-use
-caveat and the review decision are recorded in [cryptography notes](docs/cryptography.md).
+CMAC uses Tink Go v2.9.0 through a small internal adapter, preserving SCP03 key
+derivation, full MAC-chain values, and eight-byte wire tags. Dependency details
+and test evidence are recorded in [cryptography notes](docs/cryptography.md).
 
 ## Logging
 

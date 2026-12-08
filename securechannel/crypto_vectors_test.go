@@ -2,11 +2,9 @@ package securechannel
 
 import (
 	"bytes"
-	"crypto/aes"
 	"encoding/hex"
 	"testing"
 
-	"github.com/enceve/crypto/cmac"
 	"github.com/tragicpixel/yubihsm-go/authkey"
 	"github.com/tragicpixel/yubihsm-go/commands"
 )
@@ -18,44 +16,6 @@ func cryptoVectorHex(t *testing.T, value string) []byte {
 		t.Fatal(err)
 	}
 	return data
-}
-
-func TestCMACNISTKnownAnswers(t *testing.T) {
-	// NIST CMAC-AES128 examples 1-4 cover empty, complete, partial, and
-	// multiple-block inputs. These expected tags come directly from NIST:
-	// https://csrc.nist.gov/CSRC/media/Projects/Cryptographic-Standards-and-Guidelines/documents/examples/AES_CMAC.pdf
-	key := cryptoVectorHex(t, "2b7e151628aed2a6abf7158809cf4f3c")
-	for _, vector := range []struct {
-		name, message, tag string
-	}{
-		{"empty", "", "bb1d6929e95937287fa37d129b756746"},
-		{"one block", "6bc1bee22e409f96e93d7e117393172a", "070a16b46b4d4144f79bdd9dd04a287c"},
-		{"partial block", "6bc1bee22e409f96e93d7e117393172aae2d8a57", "7d85449ea6ea19c823a7bf78837dfade"},
-		{"four blocks", "6bc1bee22e409f96e93d7e117393172aae2d8a571e03ac9c9eb76fac45af8e5130c81c46a35ce411e5fbc1191a0a52eff69f2445df4f9b17ad2b417be66c3710", "51f0bebf7e3b9d92fc49741779363cfe"},
-	} {
-		t.Run(vector.name, func(t *testing.T) {
-			block, err := aes.NewCipher(key)
-			if err != nil {
-				t.Fatal(err)
-			}
-			mac, err := cmac.New(block)
-			if err != nil {
-				t.Fatal(err)
-			}
-			input, want := cryptoVectorHex(t, vector.message), cryptoVectorHex(t, vector.tag)
-			_, _ = mac.Write(input)
-			if got := mac.Sum(nil); !bytes.Equal(got, want) {
-				t.Fatalf("CMAC = %x, want %x", got, want)
-			}
-			mac.Reset()
-			for _, value := range input {
-				_, _ = mac.Write([]byte{value})
-			}
-			if got := mac.Sum(nil); !bytes.Equal(got, want) {
-				t.Fatalf("incremental CMAC = %x, want %x", got, want)
-			}
-		})
-	}
 }
 
 func TestSessionKeyAndCryptogramKnownAnswers(t *testing.T) {

@@ -16,9 +16,9 @@ import (
 	"sort"
 	"sync"
 
-	"github.com/enceve/crypto/cmac"
 	"github.com/tragicpixel/yubihsm-go/commands"
 	"github.com/tragicpixel/yubihsm-go/connector"
+	"github.com/tragicpixel/yubihsm-go/internal/cmac"
 )
 
 var (
@@ -258,14 +258,19 @@ func derive(key []byte, constant byte, length int, context []byte) []byte {
 	input[11] = constant
 	binary.BigEndian.PutUint16(input[13:15], uint16(length*8))
 	input[15] = 1
-	return sum(key, append(input, context...))[:length]
+	result, err := cmac.PRF(key, append(input, context...), uint32(length))
+	if err != nil {
+		panic(err) // Mock session keys and derivation lengths are fixed by the protocol.
+	}
+	return result
 }
 
 func sum(key, input []byte) []byte {
-	block, _ := aes.NewCipher(key)
-	mac, _ := cmac.New(block)
-	_, _ = mac.Write(input)
-	return mac.Sum(nil)
+	result, err := cmac.Sum(key, input)
+	if err != nil {
+		panic(err) // Mock session keys are fixed by the protocol.
+	}
+	return result
 }
 
 func appendCopy(a, b []byte) []byte {

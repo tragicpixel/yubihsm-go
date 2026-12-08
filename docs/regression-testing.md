@@ -7,9 +7,12 @@ production synchronization.
 ## Run the tests
 
 Use Go 1.27 and Git with this repository's full history available. Current checks
-use the dependencies in `go.mod`. Historical comparisons also use the runner's
-pinned `golang.org/x/crypto v0.14.0` dependency for the archived PBKDF2 imports;
-no Rust compiler, container, or HSM service is needed.
+use the dependencies in `go.mod`. Historical comparisons also require
+`golang.org/x/crypto` for the archived PBKDF2 imports and the runner's pinned
+`github.com/enceve/crypto v0.0.0-20160707101852-34d48bb93815` for archived CMAC.
+The runner preserves an existing workspace `x/crypto` requirement, or adds
+`v0.53.0` to match Tink's dependency baseline when absent. No Rust compiler,
+container, or HSM service is needed.
 
 ```sh
 go test ./...
@@ -59,11 +62,11 @@ The mock parses wire packets and maintains its own keys, counters, and MAC chain
 Echo, and closure over HTTP.
 
 This is a focused lifecycle test device, not a complete firmware emulator or
-independent cryptographic conformance oracle. It shares the project's CMAC
-dependency, implements only the commands listed above, and reports unsupported
-operations as Go errors. It does not emulate USB, session expiry, the complete
-command set, or all device error/status semantics. The external Rust MockHSM
-discussed during planning is not part of this setup.
+independent cryptographic conformance oracle. It shares the current project's
+Tink CMAC adapter, implements only the commands listed above, and reports
+unsupported operations as Go errors. It does not emulate USB, session expiry,
+the complete command set, or all device error/status semantics. The external Rust
+MockHSM discussed during planning is not part of this setup.
 
 ## Regression scenarios
 
@@ -135,19 +138,25 @@ authentication. The runner pins this observed upstream HEAD as an additional
 baseline; it does not silently follow future upstream changes.
 
 The runner extracts each pinned revision with `git archive`. It uses the same
-current tests and mock for every comparison, and normalizes old CertusOne and
-Indoff import paths to the workspace module path read from `go.mod`. Module files
-start from the workspace's `go.mod` and `go.sum`. Historical snapshots alone add
-`golang.org/x/crypto v0.14.0` and its pinned checksums, preserving the previous
-comparison baseline after production switched to the standard-library PBKDF2.
-The archived authentication code is unchanged. Current-workspace snapshots use
+current tests, mock, and `internal/cmac` adapter for every comparison, and
+normalizes old CertusOne and Indoff import paths to the workspace module path
+read from `go.mod`. Module files start from the workspace's `go.mod` and `go.sum`.
+Historical snapshots alone add
+`github.com/enceve/crypto v0.0.0-20160707101852-34d48bb93815` and its pinned checksums.
+They preserve the workspace's existing `golang.org/x/crypto` requirement or add
+`v0.53.0` and its
+pinned checksums when missing. This PBKDF2 dependency baseline changed from
+`v0.14.0` to stay compatible with Tink's module graph; it is not an exact
+reproduction of the previous dependency set. Historical production
+authentication and secure-channel code retain their original cryptographic
+imports; the copied current mock uses Tink through its adapter and the
+dependencies already in the workspace manifest. Current-workspace snapshots use
 the workspace module files without that overlay, and the repository's module
 files are never changed by the runner.
 
 These compatibility changes and scheduling hooks are recorded in each report.
-No historical synchronization
-decision is replaced with a reimplementation, and the working tree is not reset
-or checked out to another revision.
+No historical synchronization decision is replaced with a reimplementation,
+and the working tree is not reset or checked out to another revision.
 
 These results demonstrate the listed regressions under controlled schedules.
 They do not prove the absence of every race or deadlock, nor identify the cause

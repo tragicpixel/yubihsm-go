@@ -135,8 +135,8 @@ func run() error {
 		WorkspaceHead: head, WorkspaceModule: modulePath, Race: *withRace, Count: *count,
 		Instrumentations: []string{
 			"Historical source comes from git archive of each pinned commit; workspace source includes current tracked and untracked Go files.",
-			"All snapshots use the workspace manager_regression_test.go and internal/mockhsm. Module files start from the workspace go.mod and go.sum.",
-			"Historical snapshots alone add golang.org/x/crypto v0.14.0 and pinned checksums for their unchanged PBKDF2 imports; current-workspace module files are copied unchanged.",
+			"All snapshots use the workspace manager_regression_test.go, internal/mockhsm, and its internal/cmac adapter. Module files start from the workspace go.mod and go.sum, including the mock's Tink dependency.",
+			"Historical snapshots retain the workspace x/crypto requirement, or add v0.53.0 when absent, and pin github.com/enceve/crypto v0.0.0-20160707101852-34d48bb93815 for unchanged historical PBKDF2 and CMAC imports. The PBKDF2 dependency baseline follows Tink compatibility instead of the former v0.14.0; current-workspace module files are copied unchanged.",
 			fmt.Sprintf("Historical CertusOne and Indoff imports are normalized to the workspace module %s.", modulePath),
 			"Cleanup goroutines receive test-only before/after scheduling hooks; direct go method calls retain caller-side receiver evaluation.",
 		},
@@ -302,19 +302,7 @@ func prepare(root, dir, ref, modulePath string) error {
 	if err := copyFile(filepath.Join(root, "manager_regression_test.go"), filepath.Join(dir, "manager_regression_test.go")); err != nil {
 		return err
 	}
-	if err := filepath.WalkDir(filepath.Join(root, "internal", "mockhsm"), func(path string, entry os.DirEntry, walkErr error) error {
-		if walkErr != nil {
-			return walkErr
-		}
-		if entry.IsDir() || !strings.HasSuffix(path, ".go") {
-			return nil
-		}
-		rel, err := filepath.Rel(root, path)
-		if err != nil {
-			return err
-		}
-		return copyFile(path, filepath.Join(dir, rel))
-	}); err != nil {
+	if err := copyRegressionSupport(root, dir); err != nil {
 		return err
 	}
 	if err := filepath.WalkDir(dir, func(path string, entry os.DirEntry, walkErr error) error {
@@ -354,13 +342,41 @@ func prepare(root, dir, ref, modulePath string) error {
 	return os.WriteFile(filepath.Join(dir, "regression_instrumented_test.go"), []byte("package yubihsm\n\nfunc init() { regressionCloseHookInstalled = true }\n"), 0644)
 }
 
-// The historical sources still import x/crypto/pbkdf2. Keep their previous
-// comparison baseline independent of production's migration to crypto/pbkdf2.
-const historicalCryptoRequirement = "golang.org/x/crypto@v0.14.0"
+// The current mock and its cryptographic adapter travel together. Historical
+// production packages retain their original implementations and dependencies.
+func copyRegressionSupport(root, dir string) error {
+	for _, name := range []string{"mockhsm", "cmac"} {
+		if err := filepath.WalkDir(filepath.Join(root, "internal", name), func(path string, entry os.DirEntry, walkErr error) error {
+			if walkErr != nil {
+				return walkErr
+			}
+			if entry.IsDir() || !strings.HasSuffix(path, ".go") {
+				return nil
+			}
+			rel, err := filepath.Rel(root, path)
+			if err != nil {
+				return err
+			}
+			return copyFile(path, filepath.Join(dir, rel))
+		}); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// Historical production sources retain their original PBKDF2 and CMAC imports.
+// PBKDF2 uses the Tink-compatible module graph; CMAC retains its original version.
+var historicalCryptoRequirements = []string{
+	"golang.org/x/crypto@v0.53.0",
+	"github.com/enceve/crypto@v0.0.0-20160707101852-34d48bb93815",
+}
 
 var historicalCryptoChecksums = []string{
-	"golang.org/x/crypto v0.14.0 h1:wBqGXzWJW6m1XrIKlAH0Hs1JJ7+9KBwnIO8v66Q9cHc=",
-	"golang.org/x/crypto v0.14.0/go.mod h1:MVFd36DqK4CsrnJYDkBA3VC4m2GkXAM0PvzMCn4JQf4=",
+	"golang.org/x/crypto v0.53.0 h1:QZ4Muo8THX6CizN2vPPd5fBGHyogrdK9fG4wLPFUsto=",
+	"golang.org/x/crypto v0.53.0/go.mod h1:DNLU434OwVakk9PzuwV8w62mAJpRJL3vsgcfp4Qnsio=",
+	"github.com/enceve/crypto v0.0.0-20160707101852-34d48bb93815 h1:D22EM5TeYZJp43hGDx6dUng8mvtyYbB9BnE3+BmJR1Q=",
+	"github.com/enceve/crypto v0.0.0-20160707101852-34d48bb93815/go.mod h1:wYFFK4LYXbX7j+76mOq7aiC/EAw2S22CrzPHqgsisPw=",
 }
 
 func prepareModuleFiles(root, dir, ref string) error {
@@ -372,12 +388,40 @@ func prepareModuleFiles(root, dir, ref string) error {
 	if ref == "" {
 		return nil
 	}
+	// Keep the workspace's selected x/crypto requirement when one is already
+	// present, including an upgraded version or its indirect classification.
+	read := exec.Command("go", "mod", "edit", "-json")
+	read.Dir = dir
+	read.Env = append(os.Environ(), "GOWORK=off", "GOFLAGS=")
+	definition, err := read.Output()
+	if err != nil {
+		return fmt.Errorf("read snapshot module requirements: %w", err)
+	}
+	var mod struct {
+		Require []struct{ Path string }
+	}
+	if err := json.Unmarshal(definition, &mod); err != nil {
+		return fmt.Errorf("parse snapshot module requirements: %w", err)
+	}
+	hasWorkspaceCrypto := false
+	for _, dependency := range mod.Require {
+		if dependency.Path == "golang.org/x/crypto" {
+			hasWorkspaceCrypto = true
+		}
+	}
 	// mod edit only changes the temporary manifest; it does not fetch modules.
-	cmd := exec.Command("go", "mod", "edit", "-require="+historicalCryptoRequirement)
+	args := []string{"mod", "edit"}
+	for _, requirement := range historicalCryptoRequirements {
+		if strings.HasPrefix(requirement, "golang.org/x/crypto@") && hasWorkspaceCrypto {
+			continue
+		}
+		args = append(args, "-require="+requirement)
+	}
+	cmd := exec.Command("go", args...)
 	cmd.Dir = dir
 	cmd.Env = append(os.Environ(), "GOWORK=off", "GOFLAGS=")
 	if output, err := cmd.CombinedOutput(); err != nil {
-		return fmt.Errorf("add historical PBKDF2 dependency: %w\n%s", err, output)
+		return fmt.Errorf("add historical cryptographic dependencies: %w\n%s", err, output)
 	}
 	path := filepath.Join(dir, "go.sum")
 	sums, err := os.ReadFile(path)
