@@ -11,9 +11,9 @@ import (
 	"sync"
 
 	"github.com/enceve/crypto/cmac"
-	"github.com/indoff/yubihsm-go/authkey"
-	"github.com/indoff/yubihsm-go/commands"
-	"github.com/indoff/yubihsm-go/connector"
+	"github.com/tragicpixel/yubihsm-go/authkey"
+	"github.com/tragicpixel/yubihsm-go/commands"
+	"github.com/tragicpixel/yubihsm-go/connector"
 )
 
 type (

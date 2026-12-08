@@ -64,3 +64,22 @@ if bytes.Equal(parsedResp.Data, echoMessage) {
 }
 
 ```
+
+## Testing without hardware
+
+The repository includes an in-memory protocol mock and deterministic session-swap
+regression tests. Test this checkout with:
+
+```sh
+go test ./...
+go vet ./...
+go test -race ./...
+go run ./internal/regression -current -race -count 10 -json test-results/current-race.json
+```
+
+Imports under `github.com/tragicpixel/yubihsm-go` resolve to this local module,
+as declared in `go.mod`.
+
+An optional historical comparison verifies that known broken revisions fail the
+intended assertions and fixed revisions pass. See [regression testing](docs/regression-testing.md)
+for its command, mock coverage, and scheduling instrumentation.

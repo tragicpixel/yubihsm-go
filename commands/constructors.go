@@ -7,7 +7,7 @@ import (
 	"io"
 	"reflect"
 
-	"github.com/indoff/yubihsm-go/authkey"
+	"github.com/tragicpixel/yubihsm-go/authkey"
 )
 
 func CreateDeviceInfoCommand() (*CommandMessage, error) {
