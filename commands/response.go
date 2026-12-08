@@ -2,6 +2,7 @@ package commands
 
 import (
 	"bytes"
+	"crypto/aes"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -159,7 +160,7 @@ type (
 // If the response is an error zu parses the Error type response and returns an error of the
 // type commands.Error with the parsed error message.
 func ParseResponse(data []byte) (Response, error) {
-	if len(data) < 3 {
+	if len(data) < 3 || len(data) > MaxMessageLength {
 		return nil, errors.New("invalid response")
 	}
 
@@ -182,7 +183,7 @@ func ParseResponse(data []byte) (Response, error) {
 	case CommandTypeCreateSession:
 		return parseCreateSessionResponse(payload)
 	case CommandTypeAuthenticateSession:
-		return nil, nil
+		return parseEmptyResponse(payload)
 	case CommandTypeSessionMessage:
 		return parseSessionMessage(payload)
 	case CommandTypeGenerateAsymmetricKey:
@@ -200,13 +201,13 @@ func ParseResponse(data []byte) (Response, error) {
 	case CommandTypeGetObjectInfo:
 		return parseGetObjectInfoResponse(payload)
 	case CommandTypeCloseSession:
-		return nil, nil
+		return parseEmptyResponse(payload)
 	case CommandTypeGetPubKey:
 		return parseGetPubKeyResponse(payload)
 	case CommandTypeDeleteObject:
-		return nil, nil
+		return parseEmptyResponse(payload)
 	case CommandTypeReset:
-		return nil, nil
+		return parseEmptyResponse(payload)
 	case CommandTypeEcho:
 		return parseEchoResponse(payload)
 	case CommandTypeDeriveEcdh:
@@ -232,7 +233,7 @@ func ParseResponse(data []byte) (Response, error) {
 	case CommandTypeGetLogs:
 		return parseGetLogsResponse(payload)
 	case CommandTypeSetLogIndex:
-		return nil, nil
+		return parseEmptyResponse(payload)
 	case CommandTypeDecryptAesCbc:
 		return parseDecryptAesCbcResponse(payload)
 	case CommandTypeEncryptAesCbc:
@@ -242,6 +243,13 @@ func ParseResponse(data []byte) (Response, error) {
 	default:
 		return nil, errors.New("response type unknown / not implemented")
 	}
+}
+
+func parseEmptyResponse(payload []byte) (Response, error) {
+	if len(payload) != 0 {
+		return nil, errors.New("invalid response payload length")
+	}
+	return nil, nil
 }
 
 func parseErrorResponse(payload []byte) error {
@@ -255,6 +263,10 @@ func parseErrorResponse(payload []byte) error {
 }
 
 func parseSessionMessage(payload []byte) (Response, error) {
+	// A session ID, at least one encrypted block, and an eight-byte MAC.
+	if len(payload) < 1+aes.BlockSize+8 || (len(payload)-1-8)%aes.BlockSize != 0 {
+		return nil, errors.New("invalid encrypted response payload length")
+	}
 	return &SessionMessageResponse{
 		SessionID:     payload[0],
 		EncryptedData: payload[1 : len(payload)-8],
@@ -263,6 +275,9 @@ func parseSessionMessage(payload []byte) (Response, error) {
 }
 
 func parseDeviceInfoResponse(payload []byte) (Response, error) {
+	if len(payload) < 9 {
+		return nil, errors.New("invalid response payload length")
+	}
 	var serialNumber uint32
 	err := binary.Read(bytes.NewReader(payload[3:7]), binary.BigEndian, &serialNumber)
 	if err != nil {
@@ -369,6 +384,9 @@ func parseListObjectsResponse(payload []byte) (Response, error) {
 
 func parseGetObjectInfoResponse(payload []byte) (Response, error) {
 	response := ObjectInfoResponse{}
+	if len(payload) != binary.Size(response) {
+		return nil, errors.New("invalid response payload length")
+	}
 
 	err := binary.Read(bytes.NewReader(payload), binary.BigEndian, &response)
 	if err != nil {

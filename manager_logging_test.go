@@ -160,8 +160,7 @@ func TestManagerLoggersAreIndependentAndConcurrent(t *testing.T) {
 func TestManagerStructuredSessionLifecycleLogs(t *testing.T) {
 	device := mockhsm.New("password")
 	capture := &managerLogCapture{closed: make(chan struct{}, 1)}
-	// Initialize directly to exercise real swaps without starting the unrelated
-	// long-lived keepalive routine; its shutdown behavior predates this refactor.
+	// Initialize directly to isolate the lifecycle log assertions from keepalive.
 	manager := &SessionManager{connector: device, authKeyID: 1, password: "password", logger: capture}
 	if err := manager.swapSession(); err != nil {
 		t.Fatal(err)

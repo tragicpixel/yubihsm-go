@@ -166,6 +166,64 @@ func TestCleanupInstrumentationRejectsAmbiguousSource(t *testing.T) {
 	}
 }
 
+func TestCleanupInstrumentationPreservesContextCleanup(t *testing.T) {
+	const cleanupBody = `
+		defer s.workers.Done()
+		ctx, cancel := context.WithTimeout(context.Background(), cleanupTimeout)
+		defer cancel()
+		originalSession.CloseContext(ctx)
+	`
+	source := []byte(`package yubihsm
+import "context"
+func (s *SessionManager) swapSession() error {
+	return s.swapSessionContext(context.Background())
+}
+func (s *SessionManager) swapSessionContext(ctx context.Context) error {
+	originalSession := s.session
+	s.workers.Add(1)
+	go func() {` + cleanupBody + `}()
+	s.session = replacement
+	return nil
+}`)
+	instrumented, err := instrumentCleanup(source)
+	if err != nil {
+		t.Fatal(err)
+	}
+	file, err := parser.ParseFile(token.NewFileSet(), "manager.go", instrumented, 0)
+	if err != nil {
+		t.Fatalf("instrumentation produced invalid Go: %v\n%s", err, instrumented)
+	}
+	var cleanup *ast.GoStmt
+	ast.Inspect(file, func(node ast.Node) bool {
+		if stmt, ok := node.(*ast.GoStmt); ok {
+			cleanup = stmt
+		}
+		return true
+	})
+	if cleanup == nil {
+		t.Fatal("context cleanup goroutine disappeared")
+	}
+	closure := cleanup.Call.Fun.(*ast.FuncLit)
+	completion := closure.Body.List[0].(*ast.DeferStmt).Call.Fun.(*ast.Ident).Name
+	pause := closure.Body.List[1].(*ast.ExprStmt).X.(*ast.CallExpr).Fun.(*ast.Ident).Name
+	if completion != "regressionNotifyAfterClose" || pause != "regressionPauseBeforeClose" {
+		t.Fatal("hooks must surround all existing cleanup work, including worker completion")
+	}
+	if len(cleanup.Call.Args) != 0 || !bytes.Contains(instrumented, []byte(cleanupBody)) {
+		t.Fatal("context, receiver selection, and worker completion must retain their original semantics")
+	}
+	if !bytes.Contains(instrumented, []byte("return s.swapSessionContext(context.Background())")) {
+		t.Fatal("the legacy swap wrapper was unexpectedly changed")
+	}
+
+	// A cleanup in both methods must be rejected rather than silently selecting
+	// one and leaving the other free to race with the regression assertions.
+	ambiguous := bytes.Replace(source, []byte("return s.swapSessionContext(context.Background())"), []byte("go s.session.Close(); return s.swapSessionContext(context.Background())"), 1)
+	if _, err := instrumentCleanup(ambiguous); err == nil {
+		t.Fatal("cleanup in both swap methods must be rejected as ambiguous")
+	}
+}
+
 func TestExpectedFailureRequiresTheIntendedAssertion(t *testing.T) {
 	test := scenario{"TestRegression", "EXPECTED_REGRESSION"}
 	events := func(action, output string) []byte {

@@ -426,7 +426,7 @@ func instrumentCleanup(source []byte) ([]byte, error) {
 	var candidates []*ast.GoStmt
 	for _, decl := range file.Decls {
 		fn, ok := decl.(*ast.FuncDecl)
-		if !ok || fn.Name.Name != "swapSession" {
+		if !ok || (fn.Name.Name != "swapSession" && fn.Name.Name != "swapSessionContext") {
 			continue
 		}
 		ast.Inspect(fn.Body, func(node ast.Node) bool {
@@ -439,7 +439,7 @@ func instrumentCleanup(source []byte) ([]byte, error) {
 				call, ok := inner.(*ast.CallExpr)
 				if ok {
 					selector, ok := call.Fun.(*ast.SelectorExpr)
-					if ok && selector.Sel.Name == "Close" {
+					if ok && (selector.Sel.Name == "Close" || selector.Sel.Name == "CloseContext") {
 						hasClose = true
 					}
 				}
@@ -452,7 +452,7 @@ func instrumentCleanup(source []byte) ([]byte, error) {
 		})
 	}
 	if len(candidates) != 1 {
-		return nil, fmt.Errorf("expected exactly one cleanup goroutine in swapSession, found %d", len(candidates))
+		return nil, fmt.Errorf("expected exactly one cleanup goroutine in the session swap methods, found %d", len(candidates))
 	}
 	stmt := candidates[0]
 	hook := "\n\t\t\tdefer regressionNotifyAfterClose()\n\t\t\tregressionPauseBeforeClose()\n"

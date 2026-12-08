@@ -41,6 +41,7 @@ sm, err := yubihsm.NewSessionManager(c, 1, "password", 2)
 if err != nil {
 	panic(err)
 }
+defer sm.Destroy()
 
 echoMessage := []byte("test")
 
@@ -66,6 +67,57 @@ if bytes.Equal(parsedResp.Data, echoMessage) {
 }
 
 ```
+
+## Cancellation, HTTP configuration, and shutdown
+
+Existing constructors, `Connector` implementations, `SendCommand`,
+`SendEncryptedCommand`, and `Destroy` remain supported. New context-aware methods
+let callers cancel requests or set deadlines:
+
+```go
+ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+defer cancel()
+resp, err := sm.SendEncryptedCommandContext(ctx, command)
+```
+
+`SendCommandContext` is also available. `NewSessionManagerContext` and
+`NewSessionManagerWithLoggerContext` accept a context as their first argument for
+initial authentication; canceling that context after successful construction
+does not stop the manager. The secure-channel API likewise provides
+`AuthenticateContext`, `SendCommandContext`, `SendEncryptedCommandContext`, and
+`CloseContext` alongside the existing methods.
+
+The default HTTP connector has a 30-second overall timeout, including response
+body reads. It accepts the original `host:port` form and full HTTP(S) base URLs.
+To customize the timeout, TLS configuration, or transport, use:
+
+```go
+c := connector.NewHTTPConnectorWithClient("https://hsm.example:12345", &http.Client{
+	Timeout: 10 * time.Second,
+})
+```
+
+This returns an `*HTTPConnectorWithClient`, which implements `Connector` and
+embeds `HTTPConnector`; the original connector type and its struct literals are
+unchanged. A nil client uses the default client. A supplied client's settings
+are used unchanged, so a zero timeout requires a request context to bound I/O.
+Configure clients and connector URLs before concurrent use. Binary response
+bodies are limited to the wire format's 65,538-byte maximum; status responses
+are limited to 64 KiB. Firmware-specific command limits still apply.
+
+Call `sm.Close()` to stop keepalive, cancel active requests, join background
+workers, and close the session. It returns the session cleanup error and is safe
+to call repeatedly or concurrently. Cleanup requests have a separate five-second
+deadline. `Destroy()` calls `Close()` and discards the error for compatibility.
+Calls after shutdown cannot create replacement sessions.
+
+HTTP connectors implement the optional `connector.ContextConnector` interface.
+Existing custom connectors still work, but must implement `RequestContext` to
+make in-flight cancellation effective. A blocked legacy `Request` must return
+before shutdown can complete. Queued manager commands honor cancellation while
+waiting; direct secure-channel calls check it again after acquiring their lock.
+Cancellation of an encrypted request does not establish whether the HSM executed
+it, and does not make it safe to retry automatically.
 
 ## Logging
 
@@ -122,8 +174,8 @@ Trace maps to `slog.Level(-8)`; Debug, Info, Warn, and Error map to the matching
 slog levels. To include Trace, set the handler's minimum level to
 `slog.Level(-8)`. To display its name as `TRACE`, use the handler's `ReplaceAttr`
 option for that level, as in the [slog custom-level example](https://pkg.go.dev/log/slog#example-HandlerOptions-CustomLevels).
-The adapter uses `context.Background()` because the manager's operations do not
-accept request contexts.
+The adapter uses `context.Background()` because the logging interface does not
+carry a context; operation contexts control request cancellation.
 
 ### Standard log
 
@@ -228,13 +280,22 @@ connector's control.
 ## Testing without hardware
 
 The repository includes an in-memory protocol mock and deterministic session-swap
-regression tests. Test this checkout with:
+regression tests. It also tests shutdown during requests and session replacement,
+queued cancellation, HTTP deadlines/body cleanup, and malformed protocol replies.
+Test this checkout with:
 
 ```sh
 go test ./...
 go vet ./...
 go test -race ./...
 go run ./internal/regression -current -race -count 10 -json test-results/current-race.json
+```
+
+Parser and padding fuzz targets can be exercised separately:
+
+```sh
+go test ./commands -fuzz FuzzParseResponse -fuzztime 10s
+go test ./securechannel -fuzz FuzzUnpad -fuzztime 10s
 ```
 
 Imports under `github.com/tragicpixel/yubihsm-go` resolve to this local module,

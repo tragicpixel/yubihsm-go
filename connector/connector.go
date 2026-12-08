@@ -1,6 +1,10 @@
 package connector
 
-import "github.com/tragicpixel/yubihsm-go/commands"
+import (
+	"context"
+
+	"github.com/tragicpixel/yubihsm-go/commands"
+)
 
 type (
 	// Connector implements a simple request interface with a YubiHSM2
@@ -9,6 +13,14 @@ type (
 		Request(command *commands.CommandMessage) ([]byte, error)
 		// GetStatus requests the status of the HSM connector (not working for direct USB)
 		GetStatus() (*StatusResponse, error)
+	}
+
+	// ContextConnector optionally supports cancellation of an in-flight request.
+	// Existing Connector implementations remain valid; callers can detect this
+	// interface to propagate a request context without changing Connector.
+	ContextConnector interface {
+		Connector
+		RequestContext(context.Context, *commands.CommandMessage) ([]byte, error)
 	}
 
 	// Status represents a status state of the HSM
